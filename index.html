@@ -42,7 +42,6 @@
       line-height: 1.6;
     }
 
-    /* Removed backdrop-filter blur for fast Mali-T720 GPU scrolling on Echo Show 8 */
     nav.royal-nav {
       position: sticky;
       top: 0;
@@ -456,7 +455,6 @@
       color: var(--gold-bright);
     }
 
-    /* Companion Embeds with Lightweight Facade to save RAM on Echo Show 8 */
     .companion-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
@@ -813,7 +811,6 @@
           </div>
         </div>
 
-        <!-- SYNCHRONIZED 3-CARD COMPANION STAGE (On-Demand Embeds for Echo Show 8 RAM optimization) -->
         <div id="companion" class="companion-grid">
 
           <div class="companion-card">
@@ -998,8 +995,8 @@
       if (isSysExFlag) return true;
       if (!Array.isArray(bytes) || bytes.length === 0) return false;
       const status = bytes[0] & 0xFF;
-      if (status === 0xF0 || status === 0xF7) return true; // SysEx
-      if ((status & 0xF0) === 0xC0) return true; // Program Change (0xC0 - 0xCF)
+      if (status === 0xF0 || status === 0xF7) return true;
+      if ((status & 0xF0) === 0xC0) return true;
       return false;
     }
 
@@ -1380,44 +1377,48 @@
       let midiOutputs = new Map();
       let selectedMidiOutput = null;
       let midiOutEnabled = false;
-      let hadConnectedMidiDevice = false;
-      let autoMutedForMidi = false;
+      let isMidiConnected = false;
       const hwMidiPlayer = new HiDefMidiPlayer(null, []);
 
-      function setWebAudioMuted(muted) {
+      function applyWebAudioMuteState() {
+        const shouldMute = Boolean(isMidiConnected);
         try {
-          if (window.Tone && Tone.Destination) {
-            Tone.Destination.mute = Boolean(muted);
+          if (window.Tone) {
+            if (Tone.Destination) Tone.Destination.mute = shouldMute;
+            if (typeof Tone.getDestination === 'function') {
+              const dest = Tone.getDestination();
+              if (dest) dest.mute = shouldMute;
+            }
           }
         } catch (e) {}
 
         try {
           if (manualSynth && manualSynth.volume) {
-            manualSynth.volume.value = muted ? -Infinity : 0;
-          }
-        } catch (e) {}
-
-        try {
-          if (midiPlayer && typeof midiPlayer.muted === 'boolean') {
-            midiPlayer.muted = Boolean(muted);
+            manualSynth.volume.value = shouldMute ? -96 : 0;
           }
         } catch (e) {}
       }
 
-      function handleMidiConnectionAudioState(hasConnectedDevice) {
-        if (hasConnectedDevice) {
-          if (!hadConnectedMidiDevice) {
-            setWebAudioMuted(true);
-            autoMutedForMidi = true;
+      async function ensureAudioContextRunning() {
+        try {
+          if (window.Tone) {
+            if (Tone.context && Tone.context.state !== 'running') {
+              await Tone.start();
+            }
+            if (typeof Tone.getContext === 'function') {
+              const ctx = Tone.getContext();
+              if (ctx && ctx.state !== 'running' && typeof ctx.resume === 'function') {
+                await ctx.resume();
+              }
+            }
           }
-          hadConnectedMidiDevice = true;
-        } else {
-          if (hadConnectedMidiDevice && autoMutedForMidi) {
-            setWebAudioMuted(false);
-          }
-          hadConnectedMidiDevice = false;
-          autoMutedForMidi = false;
-        }
+        } catch (e) {}
+        applyWebAudioMuteState();
+      }
+
+      function handleMidiConnectionState(hasConnectedDevice) {
+        isMidiConnected = Boolean(hasConnectedDevice);
+        applyWebAudioMuteState();
       }
 
       function extractBwvBadge(item) {
@@ -1593,12 +1594,7 @@
       playPauseBtn.addEventListener('click', async () => {
         clearTimeout(queueAdvanceTimer);
         manualStopRequested = false;
-        try {
-          if (window.Tone && Tone.context && Tone.context.state !== 'running') {
-            await Tone.start();
-            setWebAudioMuted(autoMutedForMidi);
-          }
-        } catch (e) {}
+        await ensureAudioContextRunning();
 
         if (isPlayerRunning()) {
           midiPlayer.pause();
@@ -1639,12 +1635,12 @@
         midiOutSelect.innerHTML = '';
 
         if (!midiAccess) {
-          handleMidiConnectionAudioState(false);
+          handleMidiConnectionState(false);
           const opt = document.createElement('option');
           opt.value = '';
           opt.textContent = 'Web MIDI unavailable';
           midiOutSelect.appendChild(opt);
-          midiOutStatus.textContent = 'Connect BLE/USB MIDI or use internal audio.';
+          midiOutStatus.textContent = 'Web Audio ON • Connect BLE/USB MIDI for hardware output.';
           selectedMidiOutput = null;
           syncHwMidiState();
           return;
@@ -1652,18 +1648,18 @@
 
         const outputs = [...midiAccess.outputs.values()];
         if (outputs.length === 0) {
-          handleMidiConnectionAudioState(false);
+          handleMidiConnectionState(false);
           const opt = document.createElement('option');
           opt.value = '';
           opt.textContent = 'No MIDI output devices detected';
           midiOutSelect.appendChild(opt);
-          midiOutStatus.textContent = `0 ports • Web Audio restored • SysEx: ${sysexGranted ? 'ON' : 'fallback'}`;
+          midiOutStatus.textContent = `0 ports • Web Audio ON • SysEx: ${sysexGranted ? 'ON' : 'fallback'}`;
           selectedMidiOutput = null;
           syncHwMidiState();
           return;
         }
 
-        handleMidiConnectionAudioState(true);
+        handleMidiConnectionState(true);
 
         for (const out of outputs) {
           midiOutputs.set(out.id, out);
@@ -1783,14 +1779,14 @@
         }
         try {
           if (window.Tone) {
-            await Tone.start();
+            await ensureAudioContextRunning();
             if (!manualSynth) {
               manualSynth = new Tone.PolySynth(Tone.Synth, {
                 oscillator: { type: 'triangle' },
                 envelope: { attack: 0.01, decay: 0.25, sustain: 0.2, release: 0.4 }
               }).toDestination();
             }
-            setWebAudioMuted(autoMutedForMidi);
+            applyWebAudioMuteState();
             manualSynth.triggerAttackRelease(midiToNoteName(p), '8n');
           }
         } catch (e) {}
@@ -2033,18 +2029,19 @@
       }
 
       buildVirtualPiano();
+      applyWebAudioMuteState();
       initWebMidi();
 
       tempoSlider.addEventListener('input', applyTempoSlider);
       tempoSlider.addEventListener('change', applyTempoSlider);
 
       midiPlayer.addEventListener('load', analyzeSequence);
-      midiPlayer.addEventListener('start', () => {
+      midiPlayer.addEventListener('start', async () => {
         clearTimeout(queueAdvanceTimer);
         manualStopRequested = false;
         setPlayPauseLabel(true);
         applyTempoSlider();
-        setWebAudioMuted(autoMutedForMidi);
+        await ensureAudioContextRunning();
         if (midiOutEnabled && selectedMidiOutput) {
           hwMidiPlayer.seek((midiPlayer.currentTime || 0) * 1000);
           hwMidiPlayer.play();
@@ -2177,13 +2174,9 @@
           }, 120);
           if (autoPlay && !started) {
             started = true;
-            setTimeout(() => {
+            setTimeout(async () => {
               try {
-                if (window.Tone && Tone.context && Tone.context.state !== 'running') {
-                  Tone.start().then(() => setWebAudioMuted(autoMutedForMidi)).catch(() => {});
-                } else {
-                  setWebAudioMuted(autoMutedForMidi);
-                }
+                await ensureAudioContextRunning();
                 midiPlayer.start();
                 setPlayPauseLabel(true);
               } catch (e) {}
@@ -2195,12 +2188,12 @@
         midiPlayer.src = track.path;
 
         if (autoPlay) {
-          trackLoadTimer = setTimeout(() => {
+          trackLoadTimer = setTimeout(async () => {
             if (!started) {
               started = true;
               analyzeSequence();
               applyTempoSlider();
-              setWebAudioMuted(autoMutedForMidi);
+              await ensureAudioContextRunning();
               try {
                 midiPlayer.start();
                 setPlayPauseLabel(true);
