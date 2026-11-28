@@ -748,9 +748,8 @@
               <button id="nextTrackBtn" class="royal-btn" type="button" title="Skip to next track in queue">Next</button>
               <button id="shuffleBtn" class="royal-btn" type="button" title="Toggle shuffle order for playlist queue">Shuffle: OFF</button>
             </div>
-            <button id="midiOutToggle" class="royal-btn" type="button">MIDI Out: OFF</button>
-            <select id="midiOutSelect" aria-label="Detected MIDI Output Instrument">
-              <option value="">Scanning MIDI devices...</option>
+            <select id="midiOutSelect" aria-label="MIDI Output Instrument or Web Audio">
+              <option value="__WEB_AUDIO__">Web Audio (Internal Synth)</option>
             </select>
             <button id="midiScanBtn" class="royal-btn" type="button">Rescan</button>
             <label class="midi-filter-check" title="Block or unblock SysEx (0xF0) and Program Change (0xC0–0xCF) messages">
@@ -758,7 +757,7 @@
               <span>Block SysEx &amp; Prog Change</span>
             </label>
           </div>
-          <span id="midiOutStatus" class="midi-status-text">Checking Web MIDI support...</span>
+          <span id="midiOutStatus" class="midi-status-text">Web Audio (Internal Synth) active</span>
         </div>
 
         <div class="hidden-midi-engine" aria-hidden="true">
@@ -1297,6 +1296,8 @@
     }
 
     window.addEventListener('DOMContentLoaded', () => {
+      const WEB_AUDIO_VALUE = '__WEB_AUDIO__';
+
       const midiPlayer = document.getElementById('bachMidiPlayer');
       const virtualPianoSection = document.getElementById('virtualPianoSection');
       const nowBwv = document.getElementById('nowBwv');
@@ -1310,7 +1311,6 @@
       const tempoReadout = document.getElementById('tempoReadout');
       const timeReadout = document.getElementById('timeReadout');
 
-      const midiOutToggle = document.getElementById('midiOutToggle');
       const midiOutSelect = document.getElementById('midiOutSelect');
       const midiScanBtn = document.getElementById('midiScanBtn');
       const blockSysExProgCheckbox = document.getElementById('blockSysExProgCheckbox');
@@ -1376,27 +1376,45 @@
       let sysexGranted = false;
       let midiOutputs = new Map();
       let selectedMidiOutput = null;
-      let midiOutEnabled = false;
-      let isMidiConnected = false;
+      let webAudioSelected = true;
       const hwMidiPlayer = new HiDefMidiPlayer(null, []);
 
-      function applyWebAudioMuteState() {
-        const shouldMute = Boolean(isMidiConnected);
+      function applyAudioTargetRouting() {
+        const useWebAudio = Boolean(webAudioSelected || !selectedMidiOutput);
+
         try {
           if (window.Tone) {
-            if (Tone.Destination) Tone.Destination.mute = shouldMute;
+            if (Tone.Destination) Tone.Destination.mute = !useWebAudio;
             if (typeof Tone.getDestination === 'function') {
               const dest = Tone.getDestination();
-              if (dest) dest.mute = shouldMute;
+              if (dest) dest.mute = !useWebAudio;
             }
           }
         } catch (e) {}
 
         try {
           if (manualSynth && manualSynth.volume) {
-            manualSynth.volume.value = shouldMute ? -96 : 0;
+            manualSynth.volume.value = useWebAudio ? 0 : -96;
           }
         } catch (e) {}
+
+        try {
+          if (midiPlayer) {
+            midiPlayer.muted = !useWebAudio;
+          }
+        } catch (e) {}
+
+        if (!useWebAudio && selectedMidiOutput) {
+          hwMidiPlayer.setOutput(selectedMidiOutput);
+          hwMidiPlayer.setTempoScale((parseInt(tempoSlider.value, 10) || 100) / 100);
+          const dur = totalDuration || midiPlayer.noteSequence?.totalTime || 0;
+          const curSec = midiPlayer.currentTime || 0;
+          if (dur > 0 && curSec > 0) hwMidiPlayer.seek(curSec * 1000);
+          if (isPlayerRunning()) hwMidiPlayer.play();
+        } else {
+          hwMidiPlayer.pause(true);
+          hwMidiPlayer.setOutput(null);
+        }
       }
 
       async function ensureAudioContextRunning() {
@@ -1413,12 +1431,88 @@
             }
           }
         } catch (e) {}
-        applyWebAudioMuteState();
+        applyAudioTargetRouting();
       }
 
-      function handleMidiConnectionState(hasConnectedDevice) {
-        isMidiConnected = Boolean(hasConnectedDevice);
-        applyWebAudioMuteState();
+      function syncSelectionFromDropdown() {
+        const chosen = midiOutSelect.value;
+        if (chosen === WEB_AUDIO_VALUE || !chosen) {
+          webAudioSelected = true;
+          selectedMidiOutput = null;
+          midiOutSelect.value = WEB_AUDIO_VALUE;
+          midiOutStatus.textContent = `Web Audio (Internal Synth) • ${midiOutputs.size} MIDI port(s) available • SysEx: ${sysexGranted ? 'ON' : 'fallback'}`;
+        } else {
+          const out = midiOutputs.get(chosen);
+          if (out) {
+            webAudioSelected = false;
+            selectedMidiOutput = out;
+            midiOutStatus.textContent = `MIDI Out: ${out.name} (Web Audio muted) • SysEx: ${sysexGranted ? 'ON' : 'fallback'}`;
+          } else {
+            webAudioSelected = true;
+            selectedMidiOutput = null;
+            midiOutSelect.value = WEB_AUDIO_VALUE;
+            midiOutStatus.textContent = 'Web Audio (Internal Synth) restored';
+          }
+        }
+        applyAudioTargetRouting();
+      }
+
+      function refreshMidiOutputList() {
+        midiOutputs.clear();
+        const prevVal = midiOutSelect.value;
+        midiOutSelect.innerHTML = '';
+
+        const webAudioOpt = document.createElement('option');
+        webAudioOpt.value = WEB_AUDIO_VALUE;
+        webAudioOpt.textContent = 'Web Audio (Internal Synth)';
+        midiOutSelect.appendChild(webAudioOpt);
+
+        if (!midiAccess) {
+          webAudioSelected = true;
+          selectedMidiOutput = null;
+          midiOutSelect.value = WEB_AUDIO_VALUE;
+          midiOutStatus.textContent = 'Web Audio (Internal Synth) • Web MIDI unavailable';
+          applyAudioTargetRouting();
+          return;
+        }
+
+        const outputs = [...midiAccess.outputs.values()];
+        for (const out of outputs) {
+          midiOutputs.set(out.id, out);
+          const opt = document.createElement('option');
+          opt.value = out.id;
+          opt.textContent = out.manufacturer ? `${out.name} (${out.manufacturer})` : out.name;
+          midiOutSelect.appendChild(opt);
+        }
+
+        if (prevVal && prevVal !== WEB_AUDIO_VALUE && midiOutputs.has(prevVal)) {
+          midiOutSelect.value = prevVal;
+        } else {
+          midiOutSelect.value = WEB_AUDIO_VALUE;
+        }
+
+        syncSelectionFromDropdown();
+      }
+
+      async function initWebMidi() {
+        if (!navigator.requestMIDIAccess) {
+          refreshMidiOutputList();
+          return;
+        }
+        try {
+          midiAccess = await navigator.requestMIDIAccess({ sysex: true });
+          sysexGranted = true;
+        } catch (err) {
+          try {
+            midiAccess = await navigator.requestMIDIAccess({ sysex: false });
+            sysexGranted = false;
+          } catch (err2) {
+            midiAccess = null;
+            sysexGranted = false;
+          }
+        }
+        if (midiAccess) midiAccess.onstatechange = () => refreshMidiOutputList();
+        refreshMidiOutputList();
       }
 
       function extractBwvBadge(item) {
@@ -1607,95 +1701,13 @@
           }
           applyTempoSlider();
           midiPlayer.start();
-          if (midiOutEnabled && selectedMidiOutput) {
+          if (!webAudioSelected && selectedMidiOutput) {
             hwMidiPlayer.seek((midiPlayer.currentTime || 0) * 1000);
             hwMidiPlayer.play();
           }
           setPlayPauseLabel(true);
         }
       });
-
-      function syncHwMidiState() {
-        if (midiOutEnabled && selectedMidiOutput) {
-          hwMidiPlayer.setOutput(selectedMidiOutput);
-          hwMidiPlayer.setTempoScale((parseInt(tempoSlider.value, 10) || 100) / 100);
-          const dur = totalDuration || midiPlayer.noteSequence?.totalTime || 0;
-          const curSec = midiPlayer.currentTime || 0;
-          if (dur > 0 && curSec > 0) hwMidiPlayer.seek(curSec * 1000);
-          if (isPlayerRunning()) hwMidiPlayer.play();
-        } else {
-          hwMidiPlayer.pause(true);
-          hwMidiPlayer.setOutput(null);
-        }
-      }
-
-      function refreshMidiOutputList() {
-        midiOutputs.clear();
-        const prevId = midiOutSelect.value;
-        midiOutSelect.innerHTML = '';
-
-        if (!midiAccess) {
-          handleMidiConnectionState(false);
-          const opt = document.createElement('option');
-          opt.value = '';
-          opt.textContent = 'Web MIDI unavailable';
-          midiOutSelect.appendChild(opt);
-          midiOutStatus.textContent = 'Web Audio ON • Connect BLE/USB MIDI for hardware output.';
-          selectedMidiOutput = null;
-          syncHwMidiState();
-          return;
-        }
-
-        const outputs = [...midiAccess.outputs.values()];
-        if (outputs.length === 0) {
-          handleMidiConnectionState(false);
-          const opt = document.createElement('option');
-          opt.value = '';
-          opt.textContent = 'No MIDI output devices detected';
-          midiOutSelect.appendChild(opt);
-          midiOutStatus.textContent = `0 ports • Web Audio ON • SysEx: ${sysexGranted ? 'ON' : 'fallback'}`;
-          selectedMidiOutput = null;
-          syncHwMidiState();
-          return;
-        }
-
-        handleMidiConnectionState(true);
-
-        for (const out of outputs) {
-          midiOutputs.set(out.id, out);
-          const opt = document.createElement('option');
-          opt.value = out.id;
-          opt.textContent = out.manufacturer ? `${out.name} (${out.manufacturer})` : out.name;
-          midiOutSelect.appendChild(opt);
-        }
-
-        if (prevId && midiOutputs.has(prevId)) midiOutSelect.value = prevId;
-        selectedMidiOutput = midiOutputs.get(midiOutSelect.value) || outputs[0];
-        midiOutSelect.value = selectedMidiOutput.id;
-        midiOutStatus.textContent = `${outputs.length} port(s) • ${selectedMidiOutput.name} • Web Audio MUTED • SysEx: ${sysexGranted ? 'ON' : 'fallback'}`;
-        syncHwMidiState();
-      }
-
-      async function initWebMidi() {
-        if (!navigator.requestMIDIAccess) {
-          refreshMidiOutputList();
-          return;
-        }
-        try {
-          midiAccess = await navigator.requestMIDIAccess({ sysex: true });
-          sysexGranted = true;
-        } catch (err) {
-          try {
-            midiAccess = await navigator.requestMIDIAccess({ sysex: false });
-            sysexGranted = false;
-          } catch (err2) {
-            midiAccess = null;
-            sysexGranted = false;
-          }
-        }
-        if (midiAccess) midiAccess.onstatechange = () => refreshMidiOutputList();
-        refreshMidiOutputList();
-      }
 
       function updateTempoKeyDisplay() {
         tempoKeySummary.textContent = `${currentTempoNotesText} • ${currentKeySigText}`;
@@ -1724,7 +1736,7 @@
 
           hwMidiPlayer.setEvents(parsed.events);
           hwMidiPlayer.setTempoScale((parseInt(tempoSlider.value, 10) || 100) / 100);
-          if (midiOutEnabled && selectedMidiOutput && isPlayerRunning()) {
+          if (!webAudioSelected && selectedMidiOutput && isPlayerRunning()) {
             hwMidiPlayer.seek((midiPlayer.currentTime || 0) * 1000);
             hwMidiPlayer.play();
           }
@@ -1737,20 +1749,11 @@
         hwMidiPlayer.setBlockSysExAndProgramChange(blockSysExProgCheckbox.checked);
       });
 
-      midiOutToggle.addEventListener('click', async () => {
-        if (!midiAccess && navigator.requestMIDIAccess) await initWebMidi();
-        midiOutEnabled = !midiOutEnabled;
-        midiOutToggle.textContent = midiOutEnabled ? 'MIDI Out: ON' : 'MIDI Out: OFF';
-        midiOutToggle.classList.toggle('active-toggle', midiOutEnabled);
-        syncHwMidiState();
-      });
-
-      midiOutSelect.addEventListener('change', () => {
-        selectedMidiOutput = midiOutputs.get(midiOutSelect.value) || null;
-        if (selectedMidiOutput) {
-          midiOutStatus.textContent = `${midiOutputs.size} port(s) • ${selectedMidiOutput.name} • Web Audio MUTED • SysEx: ${sysexGranted ? 'ON' : 'fallback'}`;
+      midiOutSelect.addEventListener('change', async () => {
+        syncSelectionFromDropdown();
+        if (webAudioSelected) {
+          await ensureAudioContextRunning();
         }
-        syncHwMidiState();
       });
 
       midiScanBtn.addEventListener('click', () => initWebMidi());
@@ -1770,12 +1773,13 @@
 
       async function playManualKey(midi) {
         const p = Math.max(0, Math.min(127, Math.round(midi)));
-        if (midiOutEnabled && selectedMidiOutput) {
+        if (!webAudioSelected && selectedMidiOutput) {
           const ts = performance.now();
           try {
             selectedMidiOutput.send([0x90, p, 96], ts);
             selectedMidiOutput.send([0x80, p, 0], ts + 220);
           } catch (e) {}
+          return;
         }
         try {
           if (window.Tone) {
@@ -1786,7 +1790,7 @@
                 envelope: { attack: 0.01, decay: 0.25, sustain: 0.2, release: 0.4 }
               }).toDestination();
             }
-            applyWebAudioMuteState();
+            applyAudioTargetRouting();
             manualSynth.triggerAttackRelease(midiToNoteName(p), '8n');
           }
         } catch (e) {}
@@ -2029,7 +2033,7 @@
       }
 
       buildVirtualPiano();
-      applyWebAudioMuteState();
+      applyAudioTargetRouting();
       initWebMidi();
 
       tempoSlider.addEventListener('input', applyTempoSlider);
@@ -2042,7 +2046,7 @@
         setPlayPauseLabel(true);
         applyTempoSlider();
         await ensureAudioContextRunning();
-        if (midiOutEnabled && selectedMidiOutput) {
+        if (!webAudioSelected && selectedMidiOutput) {
           hwMidiPlayer.seek((midiPlayer.currentTime || 0) * 1000);
           hwMidiPlayer.play();
         }
