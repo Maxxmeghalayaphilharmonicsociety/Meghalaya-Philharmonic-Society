@@ -4,13 +4,18 @@
 # - Keeps existing entries and custom titles/tags intact
 # - Adds any newly discovered .mid / .midi files from all folders
 # - Removes entries whose files no longer exist on disk
+#
+# The website's static files live in ./public, so this script works from there:
+# run it from anywhere as  .\sync-catalog.ps1   (paths in catalog.json stay "midi/...").
 
 param(
+    [string]$SiteRoot = (Join-Path $PSScriptRoot "public"),
     [string]$MidiRoot = "midi",
     [string]$OutFile  = "catalog.json"
 )
 
 $ErrorActionPreference = "Stop"
+Set-Location -Path $SiteRoot
 
 if (-not (Test-Path -Path $MidiRoot)) {
     Write-Error "MIDI folder '$MidiRoot' not found in: $(Get-Location)"
